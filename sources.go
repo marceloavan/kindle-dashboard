@@ -51,24 +51,66 @@ func envOr(key, def string) string {
 	return def
 }
 
-// fetchGET returns the body of url, capped at 2 MiB, with a 15s timeout.
-func fetchGET(rawurl string) ([]byte, error) {
-	client := &http.Client{Timeout: 15 * time.Second}
+// fetchOnce performs a single GET with the given timeout, returning the body
+// and whether the failure is worth retrying (network errors, 429, 5xx).
+func fetchOnce(rawurl string, timeout time.Duration) ([]byte, bool, error) {
+	client := &http.Client{Timeout: timeout}
 	req, err := http.NewRequest(http.MethodGet, rawurl, nil)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	// Some providers (Yahoo) reject requests without a user agent.
 	req.Header.Set("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) kindle-dashboard")
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, true, err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("http %d", resp.StatusCode)
+	switch {
+	case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500:
+		return nil, true, fmt.Errorf("http %d", resp.StatusCode)
+	case resp.StatusCode != http.StatusOK:
+		return nil, false, fmt.Errorf("http %d", resp.StatusCode)
 	}
-	return io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if err != nil {
+		return nil, true, err
+	}
+	return body, false, nil
+}
+
+// fetchRetry GETs rawurl up to attempts times with exponential backoff
+// (1s, 2s, ...) on retryable failures. Permanent failures (4xx) fail fast.
+// A short stale-data delay is preferred over rendering wrong data.
+func fetchRetry(rawurl string, attempts int, timeout time.Duration) ([]byte, error) {
+	var lastErr error
+	for i := 0; i < attempts; i++ {
+		if i > 0 {
+			delay := time.Duration(1<<uint(i-1)) * time.Second
+			fmt.Printf("fetch %s failed (%v); retry %d/%d in %v\n", rawurl, lastErr, i, attempts-1, delay)
+			time.Sleep(delay)
+		}
+		body, retryable, err := fetchOnce(rawurl, timeout)
+		if err == nil {
+			return body, nil
+		}
+		lastErr = err
+		if !retryable {
+			break
+		}
+	}
+	return nil, fmt.Errorf("fetch failed after %d attempts: %w", attempts, lastErr)
+}
+
+// fetchGET is the default fetch: 3 attempts, 10s timeout each.
+func fetchGET(rawurl string) ([]byte, error) {
+	return fetchRetry(rawurl, 3, 10*time.Second)
+}
+
+// fetchQuote is the per-ticker fetch: 2 attempts, 6s timeout each, so a
+// fully unreachable quotes provider cannot stall the whole render for long.
+func fetchQuote(rawurl string) ([]byte, error) {
+	return fetchRetry(rawurl, 2, 6*time.Second)
 }
 
 // currentTime returns the current time in the dashboard's display timezone
@@ -303,7 +345,7 @@ type yahooChart struct {
 func yahooQuote(symbol string) (price, prev float64, err error) {
 	api := "https://query1.finance.yahoo.com/v8/finance/chart/" +
 		url.QueryEscape(symbol) + "?range=1d&interval=1d"
-	body, err := fetchGET(api)
+	body, err := fetchQuote(api)
 	if err != nil {
 		return 0, 0, err
 	}

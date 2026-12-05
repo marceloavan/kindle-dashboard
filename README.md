@@ -101,10 +101,13 @@ in Actions, or env vars when running locally):
 Weather uses [Open-Meteo](https://open-meteo.com) (including the 3-day
 forecast strip), market quotes use Yahoo Finance, and macro indicators use
 the Banco Central [SGS API](https://dadosabertos.bcb.gov.br) — all free and
-**no API keys**. The quote watchlist lives in `defaultQuotes` in
-`sources.go` (edit to taste). To add a source, write a function returning
-`Card`s in `sources.go` and append it in `build_cards()`. Keep any API keys
-in GitHub Actions secrets — never in the code or the rendered image.
+**no API keys**. External fetches retry transient failures with exponential
+backoff (3 attempts; quotes 2) before a card degrades, preferring a short
+stale-data delay over a wrong dashboard. The quote watchlist lives in
+`defaultQuotes` in `sources.go` (edit to taste). To add a source, write a
+function returning `Card`s in `sources.go` and append it in `build_cards()`.
+Keep any API keys in GitHub Actions secrets — never in the code or the
+rendered image.
 
 ## ⚠️ Public by design
 
