@@ -32,7 +32,23 @@ type Card struct {
 	Icon string
 	// Forecast is an optional 3-day strip rendered under the rows.
 	Forecast []ForecastDay
-	Rows     []Row
+	// Table is an optional aligned table rendered before the rows.
+	Table *Table
+	Rows  []Row
+}
+
+// Table is an aligned table section: a header row of column labels above
+// rows of label + right-aligned cells.
+type Table struct {
+	Header []string
+	Rows   []TableRow
+}
+
+// TableRow is one table row. Cells[0] is the price, the rest align under
+// the header columns. A row with no cells is a full-width section label.
+type TableRow struct {
+	Label string
+	Cells []string
 }
 
 // ForecastDay is one column of the forecast strip.
@@ -283,6 +299,7 @@ func weatherCard() Card {
 // ---------- Markets (Yahoo Finance, no API key) ----------
 
 // indexQuotes are always shown, in this order, at the top of the card.
+// Currencies (dólar/euro) live in the Câmbio card with their 1D/5D/1M trends.
 var indexQuotes = []struct {
 	symbol string
 	label  string
@@ -290,7 +307,6 @@ var indexQuotes = []struct {
 	prefix string
 }{
 	{"^BVSP", "IBOV", 0, ""},
-	{"BRL=X", "Dólar", 2, "R$ "},
 	{"^GSPC", "S&P 500", 0, "US$ "},
 }
 
@@ -336,32 +352,14 @@ type yahooChart struct {
 				ChartPreviousClose float64 `json:"chartPreviousClose"`
 				PreviousClose      float64 `json:"previousClose"`
 			} `json:"meta"`
+			Indicators struct {
+				Quote []struct {
+					Close []float64 `json:"close"`
+				} `json:"quote"`
+			} `json:"indicators"`
 		} `json:"result"`
 		Error any `json:"error"`
 	} `json:"chart"`
-}
-
-// yahooQuote returns the latest price and previous close for a symbol.
-func yahooQuote(symbol string) (price, prev float64, err error) {
-	api := "https://query1.finance.yahoo.com/v8/finance/chart/" +
-		url.QueryEscape(symbol) + "?range=1d&interval=1d"
-	body, err := fetchQuote(api)
-	if err != nil {
-		return 0, 0, err
-	}
-	var c yahooChart
-	if err := json.Unmarshal(body, &c); err != nil {
-		return 0, 0, err
-	}
-	if c.Chart.Error != nil || len(c.Chart.Result) == 0 {
-		return 0, 0, fmt.Errorf("no data for %s", symbol)
-	}
-	m := c.Chart.Result[0].Meta
-	prev = m.ChartPreviousClose
-	if prev == 0 {
-		prev = m.PreviousClose
-	}
-	return m.RegularMarketPrice, prev, nil
 }
 
 // ptNum formats a number with Brazilian grouping (1.234,56).
@@ -387,53 +385,102 @@ func ptNum(v float64, dec int) string {
 	return b.String()
 }
 
-// formatQuote renders "R$ 38,72 ▲ +2,4%" style values.
-func formatQuote(prefix string, price float64, dec int, chg float64) string {
+// yahooCloses returns the daily closes for the last ~3 months of a symbol.
+func yahooCloses(symbol string) ([]float64, error) {
+	api := "https://query1.finance.yahoo.com/v8/finance/chart/" +
+		url.QueryEscape(symbol) + "?range=3mo&interval=1d"
+	body, err := fetchQuote(api)
+	if err != nil {
+		return nil, err
+	}
+	var c yahooChart
+	if err := json.Unmarshal(body, &c); err != nil {
+		return nil, err
+	}
+	if c.Chart.Error != nil || len(c.Chart.Result) == 0 ||
+		len(c.Chart.Result[0].Indicators.Quote) == 0 {
+		return nil, fmt.Errorf("no series for %s", symbol)
+	}
+	raw := c.Chart.Result[0].Indicators.Quote[0].Close
+	closes := []float64{}
+	for _, v := range raw {
+		if v > 0 { // drop null slots (decoded as 0)
+			closes = append(closes, v)
+		}
+	}
+	if len(closes) < 2 {
+		return nil, fmt.Errorf("not enough closes for %s", symbol)
+	}
+	return closes, nil
+}
+
+// pctChange returns the percentage change of the last close against the
+// close `back` positions earlier.
+func pctChange(closes []float64, back int) (float64, bool) {
+	if len(closes) <= back {
+		return 0, false
+	}
+	base := closes[len(closes)-1-back]
+	if base == 0 {
+		return 0, false
+	}
+	return (closes[len(closes)-1] - base) / base * 100, true
+}
+
+// chgTxt renders an arrow and signed percentage, e.g. "▲+0,5%".
+func chgTxt(chg float64) string {
 	arrow, sign := "▲", "+"
 	if chg < 0 {
 		arrow, sign = "▼", "−"
 	}
-	return fmt.Sprintf("%s%s %s %s%s%%",
-		prefix, ptNum(price, dec), arrow, sign, ptNum(math.Abs(chg), 1))
+	return fmt.Sprintf("%s%s%s%%", arrow, sign, ptNum(math.Abs(chg), 1))
+}
+
+// trendCells returns the 1D/5D/1M percentage cells for daily closes.
+func trendCells(closes []float64) []string {
+	cells := []string{}
+	for _, back := range []int{1, 5, 22} {
+		if chg, ok := pctChange(closes, back); ok {
+			cells = append(cells, chgTxt(chg))
+		} else {
+			cells = append(cells, "—")
+		}
+	}
+	return cells
 }
 
 func marketsCard() Card {
-	var rows []Row
+	table := Table{Header: []string{"1D", "5D", "1M"}}
 
-	// Indices first, always shown.
+	// Indices first, always shown, with the full tendency.
 	for _, q := range indexQuotes {
-		price, prev, err := yahooQuote(q.symbol)
+		closes, err := yahooCloses(q.symbol)
 		if err != nil {
-			rows = append(rows, Row{q.label, "—"})
+			table.Rows = append(table.Rows, TableRow{Label: q.label, Cells: []string{"—"}})
 			continue
 		}
-		chg := 0.0
-		if prev > 0 {
-			chg = (price - prev) / prev * 100
-		}
-		rows = append(rows, Row{q.label, formatQuote(q.prefix, price, q.dec, chg)})
+		cells := []string{fmt.Sprintf("%s%s", q.prefix, ptNum(closes[len(closes)-1], q.dec))}
+		cells = append(cells, trendCells(closes)...)
+		table.Rows = append(table.Rows, TableRow{Label: q.label, Cells: cells})
 		time.Sleep(150 * time.Millisecond)
 	}
 
-	// Watchlist: keep only the biggest movers, ranked.
+	// Watchlist: keep only the biggest movers (by 1D change), ranked.
 	type mover struct {
 		label  string
-		price  float64
+		closes []float64
 		chg    float64
 		dec    int
 		prefix string
 	}
 	var movers []mover
 	for _, q := range defaultQuotes {
-		price, prev, err := yahooQuote(q.symbol)
+		closes, err := yahooCloses(q.symbol)
 		if err != nil {
 			continue
 		}
-		chg := 0.0
-		if prev > 0 {
-			chg = (price - prev) / prev * 100
-		}
-		movers = append(movers, mover{q.label, price, chg, q.dec, q.prefix})
+		chg, _ := pctChange(closes, 1)
+		movers = append(movers, mover{q.label, closes, chg, q.dec, q.prefix})
 		time.Sleep(150 * time.Millisecond)
 	}
 	sort.Slice(movers, func(i, j int) bool { return movers[i].chg > movers[j].chg })
@@ -449,23 +496,21 @@ func marketsCard() Card {
 			losses = append(losses, movers[i])
 		}
 	}
-	if len(gains) > 0 {
-		rows = append(rows, Row{"", "Altas"})
-		for _, m := range gains {
-			rows = append(rows, Row{m.label, formatQuote(m.prefix, m.price, m.dec, m.chg)})
+	addMoverRows := func(section string, ms []mover) {
+		if len(ms) == 0 {
+			return
+		}
+		table.Rows = append(table.Rows, TableRow{Label: section})
+		for _, m := range ms {
+			cells := []string{fmt.Sprintf("%s%s", m.prefix, ptNum(m.closes[len(m.closes)-1], m.dec))}
+			cells = append(cells, trendCells(m.closes)...)
+			table.Rows = append(table.Rows, TableRow{Label: m.label, Cells: cells})
 		}
 	}
-	if len(losses) > 0 {
-		rows = append(rows, Row{"", "Baixas"})
-		for _, m := range losses {
-			rows = append(rows, Row{m.label, formatQuote(m.prefix, m.price, m.dec, m.chg)})
-		}
-	}
+	addMoverRows("Altas", gains)
+	addMoverRows("Baixas", losses)
 
-	if len(rows) == 0 {
-		return Card{Title: "Mercados", Rows: []Row{{"", "Indisponível"}}}
-	}
-	return Card{Title: "Mercados", Rows: rows}
+	return Card{Title: "Mercados", Table: &table}
 }
 
 // ---------- Indicators (Banco Central SGS API, no key) ----------
@@ -498,19 +543,41 @@ func bcbLatest(series int) (float64, error) {
 }
 
 func indicatorsCard() Card {
-	title := "Indicadores"
-	rows := []Row{
-		{"Selic", "—"},
-		{"IPCA 12m", "—"},
+	title := "Câmbio & Indicadores"
+	table := Table{Header: []string{"1D", "5D", "1M"}}
+
+	// Dólar and euro with the 1D/5D/1M tendency.
+	for _, c := range []struct {
+		symbol string
+		label  string
+	}{
+		{"BRL=X", "Dólar"},
+		{"EURBRL=X", "Euro"},
+	} {
+		closes, err := yahooCloses(c.symbol)
+		if err != nil {
+			table.Rows = append(table.Rows, TableRow{Label: c.label, Cells: []string{"—"}})
+			continue
+		}
+		cells := []string{"R$ " + ptNum(closes[len(closes)-1], 2)}
+		cells = append(cells, trendCells(closes)...)
+		table.Rows = append(table.Rows, TableRow{Label: c.label, Cells: cells})
 	}
+
+	rows := []Row{}
 	// 432 = Selic meta (% a.a.), 13522 = IPCA acumulado em 12 meses (%).
 	if selic, err := bcbLatest(432); err == nil {
-		rows[0] = Row{"Selic", fmt.Sprintf("%s%% a.a.", ptNum(selic, 2))}
+		rows = append(rows, Row{"Selic", fmt.Sprintf("%s%% a.a.", ptNum(selic, 2))})
+	} else {
+		rows = append(rows, Row{"Selic", "—"})
 	}
 	if ipca, err := bcbLatest(13522); err == nil {
-		rows[1] = Row{"IPCA 12m", fmt.Sprintf("%s%%", ptNum(ipca, 2))}
+		rows = append(rows, Row{"IPCA 12m", fmt.Sprintf("%s%%", ptNum(ipca, 2))})
+	} else {
+		rows = append(rows, Row{"IPCA 12m", "—"})
 	}
-	return Card{Title: title, Rows: rows}
+
+	return Card{Title: title, Table: &table, Rows: rows}
 }
 
 // buildCards assembles every card, top to bottom, for the dashboard.
