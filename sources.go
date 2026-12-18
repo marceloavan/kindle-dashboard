@@ -427,13 +427,14 @@ func pctChange(closes []float64, back int) (float64, bool) {
 	return (closes[len(closes)-1] - base) / base * 100, true
 }
 
-// chgTxt renders an arrow and signed percentage, e.g. "▲+0,5%".
+// chgTxt renders an arrow and percentage, e.g. "▲0,5%" (the arrow carries
+// the direction, so no sign is needed and cells stay narrow).
 func chgTxt(chg float64) string {
-	arrow, sign := "▲", "+"
+	arrow := "▲"
 	if chg < 0 {
-		arrow, sign = "▼", "−"
+		arrow = "▼"
 	}
-	return fmt.Sprintf("%s%s%s%%", arrow, sign, ptNum(math.Abs(chg), 1))
+	return fmt.Sprintf("%s%s%%", arrow, ptNum(math.Abs(chg), 1))
 }
 
 // trendCells returns the 1D/5D/1M percentage cells for daily closes.

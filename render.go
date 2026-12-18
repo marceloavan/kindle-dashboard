@@ -43,8 +43,9 @@ const (
 	cardGap    = 12
 	headerSize = 14
 	headerLine = 18
-	colW       = 80
-	priceGap   = 20
+	trendSize  = 16
+	colW       = 78
+	priceGap   = 12
 	heroSub    = 20
 	cardHero   = 30
 	footerH    = 38
@@ -320,6 +321,7 @@ func render(cards []Card, grayscale bool) image.Image {
 		// Aligned table section: column headers once, right-aligned cells.
 		if card.Table != nil {
 			hdrFace := loadFace(false, float64(headerSize*s))
+			trendFace := loadFace(false, float64(trendSize*s))
 			n := len(card.Table.Header)
 			edges := make([]int, n)
 			for i := range edges {
@@ -331,7 +333,7 @@ func render(cards []Card, grayscale bool) image.Image {
 			}
 			ty += headerLine * s
 			// Reserve a full column for the price so it never collides
-			// with the first trend column.
+			// with the first trend column; labels sit to its left.
 			priceEdge := edges[0] - (colW+priceGap)*s
 			for _, r := range card.Table.Rows {
 				if len(r.Cells) == 0 {
@@ -346,8 +348,10 @@ func render(cards []Card, grayscale bool) image.Image {
 					drawText(img, bodyFace, priceEdge-pw, ty, r.Cells[0], 0)
 				}
 				for i := 1; i < len(r.Cells) && i-1 < n; i++ {
-					cw := int(font.MeasureString(bodyFace, r.Cells[i]) >> 6)
-					drawText(img, bodyFace, edges[i-1]-cw, ty, r.Cells[i], 0)
+					cw := int(font.MeasureString(trendFace, r.Cells[i]) >> 6)
+					// Vertically center the smaller trend text on the row.
+					top := ty + faceH(bodyFace)/2 - faceH(trendFace)/2
+					drawText(img, trendFace, edges[i-1]-cw, top, r.Cells[i], 0)
 				}
 				ty += bodyLine
 			}
