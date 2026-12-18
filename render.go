@@ -330,7 +330,9 @@ func render(cards []Card, grayscale bool) image.Image {
 				drawText(img, hdrFace, edges[i]-hw, ty, htxt, 0)
 			}
 			ty += headerLine * s
-			priceEdge := edges[0] - priceGap*s
+			// Reserve a full column for the price so it never collides
+			// with the first trend column.
+			priceEdge := edges[0] - (colW+priceGap)*s
 			for _, r := range card.Table.Rows {
 				if len(r.Cells) == 0 {
 					// Full-width section label.
